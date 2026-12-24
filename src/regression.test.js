@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FACTORS, REGRESSION_PRICE_LIMIT, defaultModelFactors, factorAvailability, factorPlot, factorValue, fitNeighborhoodModel, isRegressionPriceEligible, neighborhoodHomes, predictHome } from './regression';
 import { dashboardDataFromApi } from './api';
 import snapshot from './default-analysis.json';
+import synthetic from './test-fixtures/analysis-contract.synthetic.json';
 
 function fixture(n = 40) {
   return Array.from({ length: n }, (_, i) => {
@@ -13,6 +14,30 @@ function fixture(n = 40) {
 const keys = FACTORS.slice(0, 6).map(({ key }) => key);
 
 describe('neighborhood OLS', () => {
+  it('matches R predict.lm for a new listing at the observed subject characteristics', () => {
+    const dashboard = dashboardDataFromApi(synthetic, 'Subject');
+    const model = fitNeighborhoodModel(dashboard.neighborhood.listings, keys);
+    const prediction = predictHome(model, dashboard.subject.regressionFacts);
+    // R predict(lm(price ~ square_footage + bedrooms + bathrooms + lot_size +
+    // year_built + status, listings), subject, interval = 'prediction')
+    expect(prediction.value).toBeCloseTo(556157.26070002, 5);
+    expect(prediction.interval.low).toBeCloseTo(513278.88942947, 5);
+    expect(prediction.interval.high).toBeCloseTo(599035.63197058, 5);
+  });
+
+  it('uses new-observation variance and withholds intervals outside model support', () => {
+    const homes = fixture(12);
+    const model = fitNeighborhoodModel(homes, ['sqft']);
+    const center = model.factors[0].center;
+    const atCenter = predictHome(model, { sqft: center });
+    // At the mean, leverage = 1/n, and qt(0.975, 10) = 2.22813885196494.
+    const radius = 2.22813885196494 * Math.sqrt(model.residualVariance * (1 + 1 / homes.length));
+    expect(atCenter.interval.high - atCenter.value).toBeCloseTo(radius, 5);
+    expect(predictHome(model, { sqft: 10000 }).interval).toBeNull();
+    const capped = homes.map((home, i) => ({ ...home, price: i % 2 ? 2000000 : 1500000 }));
+    expect(predictHome(fitNeighborhoodModel(capped, ['sqft']), { sqft: center }).interval).toBeNull();
+  });
+
   it('recovers a known multiple regression in original dollar units', () => {
     const homes = fixture();
     const model = fitNeighborhoodModel(homes, keys);
@@ -129,6 +154,7 @@ describe('neighborhood OLS', () => {
   it('excludes the subject and duplicate homes while preserving apartment identities', () => {
     const homes = [
       { id: 'subject', fullAddress: '10 Main St, Apt 1', price: 600000 },
+      { fullAddress: '10 Main St #1', price: 600000 },
       { id: 'unit2', fullAddress: '10 Main St, Apt 2', price: 650000, lastSeenDate: '2026-01-01' },
       { id: 'unit2', fullAddress: '10 Main St, Apt 2', price: 620000, lastSeenDate: '2026-02-01' },
       { id: 'unit3', fullAddress: '10 Main St, Apt 3', price: 710000 },
@@ -137,7 +163,7 @@ describe('neighborhood OLS', () => {
     ];
     const cleaned = neighborhoodHomes(homes, { address: '10 Main St, Apt 1' });
     expect(cleaned.rows.map(({ price }) => price)).toEqual([620000, 710000]);
-    expect(cleaned.excluded).toEqual({ subject: 1, duplicates: 2, price: 1 });
+    expect(cleaned.excluded).toEqual({ subject: 2, duplicates: 2, price: 1 });
   });
 
   it('plots the same subject-specific OLS fit and residual used by the price panel', () => {

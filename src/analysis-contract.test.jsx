@@ -41,7 +41,7 @@ it('discloses the regression price exclusion without replacing reported listing 
   const comparables = dashboard.neighborhood.listings.map((home, i) => i === 0 ? { ...home, price: 12000000 } : home);
   const markup = renderToStaticMarkup(<NeighborhoodRegression subject={dashboard.subject} comparables={comparables} source={dashboard.neighborhood} />);
 
-  expect(markup).toContain('1 of 24 neighborhood listing above $2,000,000 is excluded from this sub-$2M OLS model and its figures');
+  expect(markup).toContain('1 of 24 neighborhood listings is excluded from this OLS model and its figures because the asking price exceeds $2,000,000');
   expect(markup).toContain('$12,000,000');
   expect(markup).toContain('Above $2M limit');
 });

@@ -86,3 +86,77 @@ it('shows results only after success and applies scope changes only on another s
   expect(JSON.parse(fetch.mock.calls[1][1].body).neighborhood_radius_miles).toBe(2);
   await act(async () => complete({ ok: true, json: async () => fixture }));
 });
+
+async function analyze(data = fixture) {
+  fetch.mockResolvedValueOnce({ ok: true, json: async () => data });
+  await act(async () => root.render(<App />));
+  await typeAddress(data.subject.formatted_address);
+  await submit();
+}
+async function changeInput(field, value) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+const text = selector => container.querySelector(selector).textContent;
+const area = () => container.querySelectorAll('.field-control input')[2];
+
+it('isolates regression scenarios from the AVM, market premium, listing comparison and recorded facts', async () => {
+  await analyze();
+  const observed = ['.metrics-row', '.property-facts', '.deal-assessment', '.regression-pricing'];
+  const before = observed.map(text);
+  expect(before[0]).toContain('$561,000');
+  expect(before[0]).toContain('$520,000 – $605,000');
+  expect(before[0]).toContain('5-year market changeUnavailable');
+  expect(before[1]).toContain('1,850 sqft');
+  expect(before[2]).toContain('+3.6%');
+  expect(text('.scenario-impact')).toContain('$556,157');
+  await changeInput(area(), '2050');
+  expect(text('.scenario-impact')).toContain('$586,878');
+  expect(text('.scenario-impact')).toContain('+$30,721');
+  expect(observed.map(text)).toEqual(before);
+  await act(async () => container.querySelector('[aria-label="Reset property scenario"]').click());
+  expect(area().value).toBe('1850');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('keeps invalid drafts out of estimates and only enables factors in the fitted model', async () => {
+  await analyze();
+  for (const value of ['', '-1', '0', '100001', '1850.5']) {
+    await changeInput(area(), value);
+    expect(area().getAttribute('aria-invalid')).toBe('true');
+    expect(text('.scenario-impact')).toContain('Unavailable');
+    expect(text('.metrics-row')).toContain('$561,000');
+  }
+  await changeInput(area(), '3250');
+  expect(text('.scenario-impact')).toContain('Extrapolation');
+  await act(async () => container.querySelector('.regression-factors input').click());
+  expect(area().disabled).toBe(true);
+  expect(area().value).toBe('1850');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('identifies the analyzed address and clears all old results on a failed second search', async () => {
+  await analyze();
+  await typeAddress('999 Other Street, Austin, TX 78701');
+  expect(text('.result-address')).toContain(fixture.subject.formatted_address);
+  fetch.mockRejectedValueOnce(new Error('Provider unavailable'));
+  await submit();
+  expect(text('.address-entry [role="alert"]')).toContain('Provider unavailable');
+  expect(container.querySelector('.dashboard-grid')).toBeNull();
+  expect(container.textContent).not.toContain('$561,000');
+  expect(container.querySelector('.result-address')).toBeNull();
+});
+
+it('separates the fallback from the AVM and signals a missing comparison even with an active listing', async () => {
+  await analyze({ ...fixture, comparables: [], neighborhood: null,
+    valuation: { source: 'Zillow market benchmark', price: 477497, as_of: '2026-07-31' } });
+  expect(text('.metrics-row')).toContain('Market fallback (no AVM)');
+  expect(text('.metrics-row')).toContain('Market premiumUnavailable');
+  expect(text('.deal-assessment')).toContain('$575,000');
+  expect(text('.deal-assessment')).toContain('At least three comparable listings required');
+  expect(text('.deal-assessment')).not.toContain('No active');
+  expect(container.querySelector('.toggle input').disabled).toBe(true);
+  expect(area().disabled).toBe(true);
+});

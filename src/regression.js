@@ -28,7 +28,9 @@ export function factorValue(home, key) {
 }
 
 // Keep apartment/unit text: multiple homes can share the same street address.
-const addressKey = (value) => String(value || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+const addressKey = (value) => String(value || '').trim().toLowerCase()
+  .replace(/\b(?:apt|apartment|unit|suite)\b\.?\s*#?|#/g, ' unit ')
+  .replace(/[^a-z0-9]/g, '');
 export function neighborhoodHomes(comparables, subject = {}) {
   const rows = [];
   const ids = new Map();
@@ -93,7 +95,7 @@ export function fitNeighborhoodModel(rows, selectedKeys) {
     excludedPriceCount: rows.length - eligible.length,
   };
   if (!candidates.length) return { ...result, reason: 'Select at least one factor with reported values that vary across homes.' };
-  if (training.length < 8) return { ...result, reason: `Only ${training.length} complete homes. At least 8 are required; deselect sparse factors or broaden the listing filter.` };
+  if (training.length < 8) return { ...result, reason: `Only ${training.length} complete homes. At least 8 are required. Try removing factors with missing values or broadening the search.` };
 
   const n = training.length;
   const q = [Array(n).fill(1 / Math.sqrt(n))];
@@ -150,7 +152,54 @@ export function fitNeighborhoodModel(rows, selectedKeys) {
   const looRmse = leverage.some((h) => 1 - h < 1e-8) ? null : Math.sqrt(mean(residuals.map((e, i) => (e / (1 - leverage[i])) ** 2)));
   return { ...result, ok: true, factors, coefficients, intercept, predictions, residuals,
     rSquared, adjustedRSquared: rSquared == null ? null : 1 - (1 - rSquared) * (n - 1) / (n - p),
-    rmse: Math.sqrt(sse / n), looRmse, degreesOfFreedom: n - p };
+    rmse: Math.sqrt(sse / n), looRmse, degreesOfFreedom: n - p,
+    qrR: r, residualVariance: sse / (n - p) };
+}
+
+// For integer df, substituting t = sqrt(df) tan(a) in the Student density
+// reduces its integral to a constant times the integral of cos(a)^(df-1).
+// Integrate by parts and invert the central probability by bisection.
+function tCritical95(df) {
+  function area(angle) {
+    const s = Math.sin(angle);
+    const c = Math.cos(angle);
+    const parity = (df - 1) % 2;
+    let value = parity ? s : angle;
+    for (let p = parity + 2; p < df; p += 2) {
+      value = (s * c ** (p - 1) + (p - 1) * value) / p;
+    }
+    return value;
+  }
+  let lo = 0;
+  let hi = Math.PI / 2;
+  const target = 0.95 * area(hi);
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (area(mid) < target) lo = mid;
+    else hi = mid;
+  }
+  return Math.sqrt(df) * Math.tan(hi);
+}
+
+// Individual listing prediction interval for a fixed linear model.
+// https://online.stat.psu.edu/stat501/Lesson07
+function listingInterval(model, home, value) {
+  if (!isRegressionPriceEligible(value) || !model.qrR || !(model.residualVariance > 0)) return null;
+  const x = [1, ...model.factors.map(f => (factorValue(home, f.key) - f.center) / f.scale)];
+  // Solve R' z = x to get x' (X'X)^-1 x = z'z without forming the inverse.
+  const z = [];
+  for (let i = 0; i < x.length; i++) {
+    let numerator = x[i];
+    for (let j = 0; j < i; j++) numerator -= model.qrR[j][i] * z[j];
+    z.push(numerator / model.qrR[i][i]);
+  }
+  const width = tCritical95(model.degreesOfFreedom) * Math.sqrt(model.residualVariance * (1 + dot(z, z)));
+  const low = value - width;
+  const high = value + width;
+  // Avoid truncating an interval at the price cap or implying precision
+  // to the dollar for an essentially perfect fit.
+  if (!isRegressionPriceEligible(low) || !isRegressionPriceEligible(high) || Math.round(low) === Math.round(high)) return null;
+  return { low, high };
 }
 
 // Prefer a useful subject estimate over a larger model that cannot score the subject.
@@ -178,7 +227,8 @@ export function predictHome(model, home) {
   }).map(({ label }) => label);
   if (missing.length) return { value: null, missing, outside };
   const value = model.intercept + model.coefficients.reduce((sum, factor) => sum + factor.value * factorValue(home, factor.key), 0);
-  return { value: Number.isFinite(value) ? value : null, missing, outside };
+  return { value: Number.isFinite(value) ? value : null, missing, outside,
+    interval: outside.length ? null : listingInterval(model, home, value) };
 }
 
 export function factorPlot(rows, subject, subjectPrice, factor, model) {

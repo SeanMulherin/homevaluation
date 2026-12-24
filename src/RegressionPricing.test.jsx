@@ -15,12 +15,12 @@ it('measures asking-price premiums and discounts against the model denominator',
     expect(regressionPriceComparison(500000, value)).toBeNull();
   }
 });
-it('uses an entered price ahead of the observed asking price and flags error-scale gaps', () => {
+it('uses an entered price ahead of the observed asking price without pricing verdicts', () => {
   const html = render({ priceOverride: '550000' });
   expect(html).toContain('Entered price');
   expect(html).toContain('10% above');
   expect(html).toContain('$50,000');
-  expect(html).toContain('This difference is inconclusive');
+  expect(html).not.toMatch(/inconclusive|potentially (under|over)valued/i);
 });
 it('shows signed dollar and percentage gaps', () => {
   expect(render()).toContain('−$50,000');
@@ -32,6 +32,7 @@ it('uses a clearly labeled AVM fallback without inventing a comparison price', (
   const avm = render({ comparisonPrice: 480000, comparisonLabel: 'Subject AVM estimate' });
   expect(avm).toContain('RentCast address-level estimate');
   expect(avm).toContain('−4%');
+  expect(avm).toContain('compares two models');
   const html = render({ comparisonPrice: null });
   expect(html).toContain('$500,000');
   expect(html).toContain('Not provided');
@@ -59,6 +60,32 @@ it('uses the actual fitted subject prediction and flags extrapolation', () => {
   const prediction = predictHome(model, dashboard.subject.regressionFacts);
   expect(model.ok).toBe(true);
   const html = render({ model, prediction: { ...prediction, outside: ['Square footage'] }, comparisonPrice: prediction.value * 0.9 });
-  expect(html).toContain('10% below');
+  expect(html).not.toContain('10% below');
+  expect(html).not.toContain('95% prediction interval');
   expect(html).toContain('extrapolates beyond the observed range');
+});
+
+it('reports a prediction interval for an individual listing under model assumptions', () => {
+  const dashboard = dashboardDataFromApi(fixture, 'Subject');
+  const rows = dashboard.neighborhood.listings;
+  const selected = factorAvailability(rows).filter(f => f.defaultSelected).map(f => f.key);
+  const model = fitNeighborhoodModel(rows, selected);
+  const prediction = predictHome(model, dashboard.subject.regressionFacts);
+  const html = render({ model, prediction, comparisonPrice: 575000 });
+  expect(html).toContain('3.4% above');
+  expect(html).toContain('95% prediction interval');
+  expect(html).toContain('$513,279 to $599,036');
+  expect(html).not.toMatch(/inconclusive|potentially (under|over)valued/i);
+});
+it('withholds gap and interval if the estimate or comparison is outside the price scope', () => {
+  const prediction = { value: 500000, outside: [], missing: [], interval: { low: 400000, high: 600000 } };
+  for (const props of [
+    { prediction, priceOverride: '2200000' },
+    { prediction, comparisonPrice: 2200000 },
+    { prediction: { ...prediction, value: 2200000 } },
+  ]) {
+    const html = render(props);
+    expect(html).toContain('$2,000,000 listing limit');
+    expect(html).not.toMatch(/95% prediction interval|% above|% below|overvalued|undervalued/);
+  }
 });

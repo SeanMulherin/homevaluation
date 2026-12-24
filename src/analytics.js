@@ -1,23 +1,64 @@
-export const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
+const positive = value => Number.isFinite(value) && value > 0;
 
-export function scenarioEstimate(baseSubject, scenario) {
-  if (!Number.isFinite(baseSubject.estimate) || baseSubject.estimate <= 0) return null;
-  const effects = { squareFeet: 182, baths: 28500, beds: 18000, acres: 142000, yearBuilt: 1700 };
-  const adjustment = Object.entries(effects).reduce((sum, [key, rate]) => (
-    Number.isFinite(baseSubject[key]) && Number.isFinite(scenario[key])
-      ? sum + (scenario[key] - baseSubject[key]) * rate : sum
-  ), 0);
-  if (adjustment === 0) return baseSubject.estimate;
-  return Math.max(0, Math.round((baseSubject.estimate + adjustment) / 1000) * 1000);
+const abbreviations = {
+  street: 'st', avenue: 'ave', road: 'rd', drive: 'dr', lane: 'ln', court: 'ct',
+  boulevard: 'blvd', place: 'pl', north: 'n', south: 's', east: 'e', west: 'w',
+};
+
+// Keep unit numbers. A repeated apartment and another apartment in the
+// same building must have different treatment in both comparable summaries.
+function propertyKeys(home) {
+  const keys = [];
+  if (home.id) keys.push('id:' + String(home.id).trim().toLowerCase());
+  const address = String(home.fullAddress || home.address || '').toLowerCase()
+    .replace(/\b(\d{5})-\d{4}\b/g, '$1')
+    .replace(/\b(?:apt|apartment|unit|suite)\b\.?\s*#?|#/g, ' unit ')
+    .replace(/\b[a-z]+\b/g, word => Object.hasOwn(abbreviations, word) ? abbreviations[word] : word)
+    .replace(/[^a-z0-9]/g, '');
+  if (address) keys.push('address:' + address);
+  return keys;
+}
+
+export function uniqueComparables(comparables, subject = {}) {
+  // Group IDs and addresses together so an alias in a later record cannot
+  // reintroduce the subject or count an earlier listing a second time.
+  const groups = [{ keys: new Set(propertyKeys(subject)), subject: true }];
+  for (const home of new Set(comparables)) {
+    const keys = propertyKeys(home);
+    const group = { keys: new Set(keys), home };
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const prior = groups[i];
+      if (!keys.some(key => prior.keys.has(key))) continue;
+      groups.splice(i, 1);
+      for (const key of prior.keys) group.keys.add(key);
+      if (prior.subject) group.subject = true;
+      else if ((Date.parse(prior.home.lastSeenDate) || 0) >= (Date.parse(group.home.lastSeenDate) || 0)) {
+        group.home = prior.home;
+      }
+    }
+    groups.push(group);
+  }
+  return groups.filter(g => !g.subject && positive(g.home.price)).map(g => g.home);
+}
+
+function weightedSummary(homes, values) {
+  // Only use a weight component when every home reports it. In particular,
+  // an unknown distance should never be treated as a zero-mile distance.
+  const usesDistance = homes.length > 0 && homes.every(h => Number.isFinite(h.distance) && h.distance >= 0);
+  const usesFit = homes.length > 0 && homes.every(h => Number.isFinite(h.fit) && h.fit >= 0 && h.fit <= 1);
+  let total = 0;
+  let sum = 0;
+  homes.forEach((home, i) => {
+    const weight = (usesFit ? Math.max(0.05, home.fit) : 1) / (usesDistance ? home.distance + 0.25 : 1);
+    total += weight;
+    sum += values[i] * weight;
+  });
+  return { usesDistance, usesFit, weightedValue: total ? sum / total : null };
 }
 
 export function weightedComparableValue(comparables) {
-  if (!comparables.length) return null;
-  const weighted = comparables.reduce((total, comp) => {
-    const weight = Math.max(0.05, comp.fit) / Math.max(0.2, comp.distance + 0.25);
-    return { value: total.value + comp.price * weight, weight: total.weight + weight };
-  }, { value: 0, weight: 0 });
-  return weighted.weight ? weighted.value / weighted.weight : null;
+  const homes = uniqueComparables(comparables);
+  return weightedSummary(homes, homes.map(h => h.price)).weightedValue;
 }
 
 export function median(values) {
@@ -28,65 +69,71 @@ export function median(values) {
 }
 
 export function summarizeComparables(comparables, subjectValue, subjectSqft) {
-  const prices = comparables.map((comp) => comp.price);
-  const pricePerSqft = comparables.map((comp) => comp.price / comp.sqft);
+  const homes = uniqueComparables(comparables);
+  const prices = homes.map(h => h.price);
   const medianPrice = median(prices);
-  const medianPpsf = median(pricePerSqft);
-  const weightedValue = weightedComparableValue(comparables);
   return {
-    count: comparables.length,
+    count: homes.length,
     medianPrice,
-    medianPpsf,
-    weightedValue,
-    subjectPpsf: subjectSqft > 0 ? subjectValue / subjectSqft : null,
-    differenceFromMedian: medianPrice ? ((subjectValue / medianPrice) - 1) * 100 : null,
+    medianPpsf: median(homes.filter(h => positive(h.sqft)).map(h => h.price / h.sqft)),
+    ...weightedSummary(homes, prices),
+    subjectPpsf: positive(subjectValue) && positive(subjectSqft) ? subjectValue / subjectSqft : null,
+    differenceFromMedian: medianPrice && positive(subjectValue) ? ((subjectValue / medianPrice) - 1) * 100 : null,
   };
 }
 
 export function comparableDealAssessment(comparables, askingPrice, subjectSqft) {
-  const validComparables = comparables.filter((comp) => (
-    Number.isFinite(comp.price) && comp.price > 0
-  ));
-  if (!validComparables.length) {
-    return { count: 0, expectedValue: null, discountPercent: null, dollarGap: null, confidence: 'Low', adjustedForSize: false };
+  const homes = uniqueComparables(comparables);
+  const sized = positive(subjectSqft) ? homes.filter(h => positive(h.sqft)) : [];
+  const adjustedForSize = sized.length >= 3;
+  const evidence = adjustedForSize ? sized : homes;
+  const values = evidence.map(h => adjustedForSize ? h.price / h.sqft * subjectSqft : h.price);
+  const { usesDistance, usesFit, weightedValue } = weightedSummary(evidence, values);
+  const count = evidence.length;
+  const expectedValue = count >= 3 ? weightedValue : null;
+  const dollarGap = expectedValue && positive(askingPrice) ? expectedValue - askingPrice : null;
+  // This is a descriptive screen of the available evidence, not an
+  // estimated probability. Missing distances or fit scores limit quality.
+  let quality = 'Low';
+  if (count >= 4 && usesDistance && usesFit) {
+    const mean = values.reduce((sum, v) => sum + v, 0) / count;
+    const dispersion = Math.sqrt(values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / count) / mean;
+    const averageFit = evidence.reduce((sum, h) => sum + h.fit, 0) / count;
+    if (count >= 8 && averageFit >= 0.75 && dispersion <= 0.2) quality = 'High';
+    else if (averageFit >= 0.5 && dispersion <= 0.35) quality = 'Medium';
   }
-
-  const sizeAdjusted = Number.isFinite(subjectSqft) && subjectSqft > 0
-    ? validComparables.filter((comp) => Number.isFinite(comp.sqft) && comp.sqft > 0)
-    : [];
-  const adjustedForSize = sizeAdjusted.length >= 3;
-  const evidence = adjustedForSize ? sizeAdjusted : validComparables;
-  const weightedValues = evidence.map((comp) => {
-    const weight = Math.max(0.05, comp.fit || 0) / Math.max(0.2, (comp.distance || 0) + 0.25);
-    const value = adjustedForSize ? (comp.price / comp.sqft) * subjectSqft : comp.price;
-    return { value, weight, fit: comp.fit || 0 };
-  });
-  const totalWeight = weightedValues.reduce((total, item) => total + item.weight, 0);
-  const expectedValue = totalWeight
-    ? weightedValues.reduce((total, item) => total + item.value * item.weight, 0) / totalWeight
-    : null;
-  const meanValue = weightedValues.reduce((total, item) => total + item.value, 0) / weightedValues.length;
-  const variance = weightedValues.reduce((total, item) => total + ((item.value - meanValue) ** 2), 0) / weightedValues.length;
-  const dispersion = meanValue ? Math.sqrt(variance) / meanValue : 1;
-  const averageFit = weightedValues.reduce((total, item) => total + item.fit, 0) / weightedValues.length;
-  const confidence = evidence.length >= 8 && averageFit >= 0.75 && dispersion <= 0.2
-    ? 'High'
-    : evidence.length >= 4 && averageFit >= 0.5 && dispersion <= 0.35
-      ? 'Medium'
-      : 'Low';
-  const validAskingPrice = Number.isFinite(askingPrice) && askingPrice > 0 ? askingPrice : null;
-
   return {
-    count: evidence.length,
-    expectedValue,
-    discountPercent: validAskingPrice && expectedValue ? ((expectedValue - validAskingPrice) / expectedValue) * 100 : null,
-    dollarGap: validAskingPrice && expectedValue ? expectedValue - validAskingPrice : null,
-    confidence,
-    adjustedForSize,
+    count, expectedValue, dollarGap, adjustedForSize, usesDistance, usesFit, quality,
+    discountPercent: dollarGap == null ? null : dollarGap / expectedValue * 100,
   };
 }
 
+function monthNumber(iso) {
+  const [year, month] = iso.split('-').map(Number);
+  return year * 12 + month;
+}
+
 export function sliceHistory(history, years) {
-  if (years === 'all') return history;
-  return history.slice(-Number(years) * 12 - 1);
+  if (years === 'all' || !history.length) return history;
+  const first = monthNumber(history.at(-1).iso) - years * 12;
+  return history.filter(row => monthNumber(row.iso) >= first);
+}
+
+export function marketChange(history, years) {
+  const latest = history.findLast(row => positive(row.city));
+  if (!latest) return null;
+  const target = monthNumber(latest.iso) - years * 12;
+  const start = history.find(row => monthNumber(row.iso) === target);
+  return positive(start?.city) ? (latest.city / start.city - 1) * 100 : null;
+}
+
+export function indexedHistory(history, years, estimate) {
+  const latest = history.at(-1);
+  const basis = !positive(estimate) ? null
+    : positive(latest?.bedroom) ? 'bedroom' : positive(latest?.city) ? 'city' : null;
+  const rows = sliceHistory(history, years).map(row => ({
+    ...row,
+    subjectIndex: basis && positive(row[basis]) ? Math.round(row[basis] / latest[basis] * estimate) : null,
+  }));
+  return { rows, basis };
 }

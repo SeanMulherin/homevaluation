@@ -160,3 +160,56 @@ it('does not extend an old server analysis by saving it in the browser again', (
   writeCachedDashboard('test', { freshness: { retrievedAt: new Date(Date.now() - 3600001).toISOString() } }, storage);
   expect(readCachedDashboard('test', storage)).toBeNull();
 });
+
+describe('separate home and market observations', () => {
+  it('does not attribute Zillow fallback data to the subject, even with differing data months', () => {
+    const result = dashboardDataFromApi({
+      ...payload,
+      valuation: { source: 'Zillow market benchmark', as_of: '2026-07-31', price: 710000 },
+      market: { ...payload.market, latest_value: 710000, latest_date: '2026-07-31',
+        bedroom_series: [{ date: '2026-07-31', value: 710000 }, { date: '2026-06-01', value: 700000 }] },
+    }, 'Subject');
+    expect(result.subject).toMatchObject({
+      estimate: null, low: null, high: null, marketFallback: 710000, marketFallbackAsOf: 'Jul 2026',
+      marketBenchmark: 650000, marketAsOf: 'Jun 2026', valuationAsOf: 'Not available',
+    });
+    expect(result.market.history.map(row => [row.city, row.bedroom])).toEqual([
+      [640000, null], [650000, 700000], [null, 710000],
+    ]);
+    const empty = dashboardDataFromApi({ market: { latest_value: 710000 } }, 'Subject');
+    expect(empty.subject).toMatchObject({ estimate: null, marketBenchmark: null, listingPrice: null });
+  });
+
+  it('excludes stale or unconfirmed asking prices', () => {
+    for (const fields of [{ listing_status: 'Inactive' }, { listing_lookup_status: 'error' }, { listing_lookup_status: 'not_found' }]) {
+      const result = dashboardDataFromApi({ ...payload, subject: { ...payload.subject, ...fields } }, 'Subject');
+      expect(result.subject.listingPrice).toBeNull();
+    }
+  });
+
+  it('omits subject identities and duplicate listings while retaining neighboring units', () => {
+    const home = fields => ({ ...payload.comparables[0], ...fields });
+    const result = dashboardDataFromApi({
+      subject: { id: 'subject', formatted_address: '12 North Main Street, Apt 10, Austin, TX 78701' },
+      comparables: [
+        home({ id: 'subject' }),
+        home({ formatted_address: '12 N Main St #10, Austin, TX 78701-0123' }),
+        home({ id: 'A', formatted_address: '12 N Main St Unit 11, Austin, TX 78701', last_seen_date: '2025-01-01' }),
+        home({ id: 'B', formatted_address: '12 N Main St #11, Austin, TX 78701', last_seen_date: '2026-01-01' }),
+        home({ id: 'B', formatted_address: '12 N Main St Apt 11' }),
+        home({ formatted_address: null, address_line_1: '12 N Main St', address_line_2: 'Apt 12' }),
+        home({ formatted_address: null, address_line_1: '12 N Main St', address_line_2: 'Apt 13' }),
+      ],
+    }, 'Subject');
+    expect(result.comparables.map(c => c.fullAddress)).toEqual([
+      '12 N Main St #11, Austin, TX 78701', '12 N Main St, Apt 12', '12 N Main St, Apt 13',
+    ]);
+  });
+
+  it('rejects unreadable responses and incomplete records before displaying a dashboard', async () => {
+    await expect(fetchAddressAnalysis('Example', async () => new Response('<html>error'))).rejects.toThrow('unreadable');
+    for (const broken of [null, {}, { market: payload.market }, { subject: payload.subject }, { ...payload, comparables: [null] }, { ...payload, market: { sfr_series: [{}] } }]) {
+      await expect(fetchAddressAnalysis('Example', async () => Response.json(broken))).rejects.toThrow('incomplete');
+    }
+  });
+});

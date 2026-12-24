@@ -1,20 +1,37 @@
+import { uniqueComparables } from './analytics.js';
+
 const CONFIGURED_ANALYSIS_API_URL = typeof __ANALYSIS_API_URL__ !== 'undefined' ? __ANALYSIS_API_URL__ : null;
 export const ANALYSIS_API_URL = CONFIGURED_ANALYSIS_API_URL || '/api/analysis';
 export const DASHBOARD_CACHE_TTL_MS = 60 * 60 * 1000;
-const ANALYSIS_CACHE_PREFIX = 'housing-market-lab:analysis:v5:';
+const ANALYSIS_CACHE_PREFIX = 'housing-market-lab:analysis:v6:';
 
 // Display defaults are not observations: keep missing fields null for regression.
 const observedNumber = (value) => {
-  if (value == null || typeof value === 'boolean' || String(value).trim() === '') return null;
+  if (!['string', 'number'].includes(typeof value) || String(value).trim() === '') return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-const safeNumber = (value, fallback = 0) => {
-  if (value == null || String(value).trim() === '') return fallback;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
+const positiveNumber = value => {
+  const number = observedNumber(value);
+  return number > 0 ? number : null;
 };
+
+function monthlyHistory(market) {
+  const months = new Map();
+  for (const [key, series] of [['city', market.sfr_series], ['bedroom', market.bedroom_series]]) {
+    for (const point of series || []) {
+      const iso = String(point.date || '').slice(0, 7);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(iso)) continue;
+      if (!months.has(iso)) {
+        const date = new Date(iso + '-01T12:00:00').toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+        months.set(iso, { iso, date, city: null, bedroom: null });
+      }
+      months.get(iso)[key] = positiveNumber(point.value);
+    }
+  }
+  return [...months.keys()].sort().map(iso => months.get(iso));
+}
 
 const locationFromAddress = (address) => {
   const parts = String(address || '').split(',').map((part) => part.trim()).filter(Boolean);
@@ -74,41 +91,42 @@ export function dashboardDataFromApi(payload, requestedAddress) {
   const valuation = payload.valuation || {};
   const market = payload.market || {};
   const address = rawSubject.formatted_address || requestedAddress;
-  const estimate = safeNumber(valuation.price || market.latest_value);
-  const marketBenchmark = safeNumber(market.sfr_latest_value || market.latest_value);
-  const citySeries = market.sfr_series || [];
-  const bedroomSeries = market.bedroom_series || [];
-  const hasBedroomSeries = bedroomSeries.length > 0;
-  const bedroomByDate = new Map(bedroomSeries.map((point) => [point.date, safeNumber(point.value)]));
-  const history = citySeries.map((point) => ({
-    date: new Date(`${point.date}T12:00:00`).toLocaleDateString('en-US', { month: 'short', year: '2-digit' }),
-    iso: point.date.slice(0, 7),
-    city: safeNumber(point.value),
-    bedroom: hasBedroomSeries ? bedroomByDate.get(point.date) ?? null : null,
-  }));
+  const history = monthlyHistory(market);
+  const hasBedroomSeries = history.some(row => row.bedroom != null);
+  const lastSfr = history.findLast(row => row.city != null);
+  const marketBenchmark = lastSfr?.city ?? positiveNumber(market.sfr_latest_value);
+  const marketAsOf = lastSfr ? lastSfr.iso + '-01' : market.sources?.sfr?.latest_date;
+  const estimate = valuation.source === 'RentCast AVM' ? positiveNumber(valuation.price) : null;
+  const marketFallback = valuation.source === 'Zillow market benchmark' ? positiveNumber(valuation.price) : null;
+  const status = String(rawSubject.listing_status || '').trim().toLowerCase();
+  const lookup = rawSubject.listing_lookup_status || (status === 'active' ? 'found' : 'unavailable');
+  const listingPrice = status === 'active' && lookup === 'found' ? positiveNumber(rawSubject.listing_price) : null;
   const normalizeComparable = (comparable, index) => {
-      const comparableAddress = comparable.formatted_address || comparable.address_line_1 || `Comparable ${index + 1}`;
-      const status = comparable.status || 'Unknown';
-      return {
-        id: comparable.id || null,
-        address: comparableAddress.split(',')[0],
-        fullAddress: comparableAddress,
-        location: locationFromAddress(comparableAddress),
-        status,
-        zillowUrl: status.toLowerCase() === 'active' ? zillowListingUrl(comparableAddress) : null,
-        price: observedNumber(comparable.price),
-        beds: observedNumber(comparable.bedrooms),
-        baths: observedNumber(comparable.bathrooms),
-        sqft: observedNumber(comparable.square_footage),
-        acres: observedNumber(comparable.lot_size) == null ? null : observedNumber(comparable.lot_size) / 43560,
-        yearBuilt: observedNumber(comparable.year_built),
-        propertyType: comparable.property_type || 'Unknown',
-        lastSeenDate: comparable.last_seen_date || null,
-        listedDate: comparable.listed_date || null,
-        distance: observedNumber(comparable.distance),
-        fit: safeNumber(comparable.correlation),
-      };
+    const street = [comparable.address_line_1, comparable.address_line_2].filter(Boolean).join(', ');
+    const fallbackAddress = street && [street, comparable.city, comparable.state, comparable.zip_code].filter(Boolean).join(', ');
+    const comparableAddress = comparable.formatted_address || fallbackAddress || `Comparable ${index + 1}`;
+    const reported = String(comparable.status || '').trim().toLowerCase();
+    const status = reported === 'active' ? 'Active' : reported === 'inactive' ? 'Inactive' : 'Unknown';
+    return {
+      id: comparable.id || null,
+      address: comparableAddress.split(',')[0],
+      fullAddress: comparableAddress,
+      location: locationFromAddress(comparableAddress),
+      status,
+      zillowUrl: status.toLowerCase() === 'active' ? zillowListingUrl(comparableAddress) : null,
+      price: observedNumber(comparable.price),
+      beds: observedNumber(comparable.bedrooms),
+      baths: observedNumber(comparable.bathrooms),
+      sqft: observedNumber(comparable.square_footage),
+      acres: observedNumber(comparable.lot_size) == null ? null : observedNumber(comparable.lot_size) / 43560,
+      yearBuilt: observedNumber(comparable.year_built),
+      propertyType: comparable.property_type || 'Unknown',
+      lastSeenDate: comparable.last_seen_date || null,
+      listedDate: comparable.listed_date || null,
+      distance: observedNumber(comparable.distance),
+      fit: observedNumber(comparable.correlation),
     };
+  };
   const regressionComparables = (payload.comparables || []).map(normalizeComparable);
   const neighborhood = payload.neighborhood ? {
     ...payload.neighborhood,
@@ -116,18 +134,19 @@ export function dashboardDataFromApi(payload, requestedAddress) {
   } : null;
 
   // The older size-based views need sqft; regression and factor plots retain every row.
-  const comparables = regressionComparables.filter((home) => home.price > 0 && home.sqft > 0);
-  const squareFeet = observedNumber(rawSubject.square_footage);
-  const lotSqft = safeNumber(rawSubject.lot_size);
+  const comparables = uniqueComparables(regressionComparables, { id: rawSubject.id, address })
+    .filter(home => home.sqft > 0);
+  const squareFeet = positiveNumber(rawSubject.square_footage);
+  const lotSqft = positiveNumber(rawSubject.lot_size);
   return {
     subject: {
       id: rawSubject.id || null,
       address,
       regressionFacts: {
-        sqft: observedNumber(rawSubject.square_footage),
+        sqft: squareFeet,
         beds: observedNumber(rawSubject.bedrooms),
         baths: observedNumber(rawSubject.bathrooms),
-        acres: observedNumber(rawSubject.lot_size) == null ? null : observedNumber(rawSubject.lot_size) / 43560,
+        acres: lotSqft ? lotSqft / 43560 : null,
         yearBuilt: observedNumber(rawSubject.year_built),
         status: rawSubject.listing_status || 'Unknown',
         distance: 0,
@@ -137,31 +156,33 @@ export function dashboardDataFromApi(payload, requestedAddress) {
       zip: rawSubject.zip_code || '',
       propertyType: rawSubject.property_type || 'Unknown',
       estimate,
-      low: observedNumber(valuation.price_range_low),
-      high: observedNumber(valuation.price_range_high),
+      low: estimate ? positiveNumber(valuation.price_range_low) : null,
+      high: estimate ? positiveNumber(valuation.price_range_high) : null,
       beds: observedNumber(rawSubject.bedrooms),
       baths: observedNumber(rawSubject.bathrooms),
       squareFeet,
       lotSqft,
       acres: lotSqft > 0 ? lotSqft / 43560 : null,
       yearBuilt: observedNumber(rawSubject.year_built),
-      lastSalePrice: safeNumber(rawSubject.last_sale_price),
+      lastSalePrice: positiveNumber(rawSubject.last_sale_price),
       lastSaleDate: rawSubject.last_sale_date || 'Not available',
       listingStatus: rawSubject.listing_status || null,
-      listingLookupStatus: rawSubject.listing_lookup_status || 'unavailable',
+      listingLookupStatus: lookup,
       listingLookupError: rawSubject.listing_lookup_error || null,
-      listingPrice: safeNumber(rawSubject.listing_price),
+      listingPrice,
       listedDate: displayMonth(rawSubject.listed_date),
       listingLastSeenDate: displayMonth(rawSubject.listing_last_seen_date),
-      daysOnMarket: safeNumber(rawSubject.days_on_market),
+      daysOnMarket: observedNumber(rawSubject.days_on_market),
       marketBenchmark,
-      marketAsOf: displayMonth(market.latest_date),
-      valuationAsOf: displayMonth(valuation.as_of),
-      valuationSource: valuation.source || 'Market benchmark',
+      marketAsOf: displayMonth(marketAsOf),
+      marketFallback,
+      marketFallbackAsOf: displayMonth(marketFallback ? valuation.as_of || market.latest_date : null),
+      valuationAsOf: displayMonth(estimate ? valuation.retrieved_at || valuation.as_of : null),
+      valuationSource: estimate ? 'RentCast AVM' : marketFallback ? 'Zillow market benchmark' : 'Unavailable',
     },
     market: {
       location: market.location || [rawSubject.city, rawSubject.state].filter(Boolean).join(', '),
-      primaryLabel: market.primary_label || 'Single-family homes',
+      primaryLabel: market.primary_label || (hasBedroomSeries ? 'Bedroom segment' : 'Single-family homes'),
       hasBedroomSeries,
       history,
     },
@@ -173,7 +194,7 @@ export function dashboardDataFromApi(payload, requestedAddress) {
       cacheTtlSeconds: payload.data_freshness?.cache_ttl_seconds ?? null,
       metadataAvailable: payload.data_freshness?.metadata_available ?? Boolean(payload.data_freshness?.retrieved_at),
       refreshRequested: payload.data_freshness?.refresh_requested || false,
-      valuationRequestedAt: valuation.retrieved_at || null,
+      valuationRequestedAt: estimate ? valuation.retrieved_at || null : null,
       marketSources: market.sources || null,
     },
     neighborhood,
@@ -196,7 +217,25 @@ export async function fetchAddressAnalysis(address, fetchImpl = fetch, options =
       neighborhood_max_age_days: options.maxAgeDays ?? 180,
     }),
   });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error || 'Address analysis could not be loaded.');
-  return dashboardDataFromApi(payload, address);
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error('The housing service returned an unreadable response.');
+  }
+  if (!response.ok) throw new Error(payload?.error || 'Address analysis could not be loaded.');
+  const isRecord = value => value != null && typeof value === 'object' && !Array.isArray(value);
+  const arrays = [payload?.comparables, payload?.neighborhood?.listings, payload?.market?.sfr_series, payload?.market?.bedroom_series];
+  if (!isRecord(payload?.subject) || !isRecord(payload?.market) ||
+      typeof payload.subject.formatted_address !== 'string' || !payload.subject.formatted_address.trim() ||
+      !Array.isArray(payload.market.sfr_series) || !payload.market.sfr_series.length ||
+      (payload.warnings != null && (!Array.isArray(payload.warnings) || payload.warnings.some(w => typeof w !== 'string'))) ||
+      arrays.some(rows => rows != null && (!Array.isArray(rows) || !rows.every(isRecord)))) {
+    throw new Error('The housing service returned an incomplete analysis.');
+  }
+  const dashboard = dashboardDataFromApi(payload, address);
+  if (!dashboard.market.history.some(row => row.city != null)) {
+    throw new Error('The housing service returned an incomplete market history.');
+  }
+  return dashboard;
 }

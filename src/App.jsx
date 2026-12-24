@@ -8,18 +8,13 @@ import {
   BedDouble,
   Building2,
   CalendarDays,
-  Check,
-  ChevronDown,
   CircleDollarSign,
-  ExternalLink,
-  Home,
   Info,
   LandPlot,
   MapPin,
   RefreshCw,
   Ruler,
   Search,
-  SlidersHorizontal,
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
@@ -36,14 +31,16 @@ import {
 } from 'recharts';
 import {
   comparableDealAssessment,
-  scenarioEstimate,
-  sliceHistory,
+  indexedHistory,
+  marketChange,
   summarizeComparables,
 } from './analytics';
 import {
   dashboardDataFromApi,
   fetchAddressAnalysis,
 } from './api';
+import PropertyScenario from './PropertyScenario';
+import { defaultModelFactors, fitNeighborhoodModel, neighborhoodHomes } from './regression';
 import NeighborhoodRegression from './NeighborhoodRegression';
 import DataFreshness, { NeighborhoodScopeControls } from './DataFreshness';
 
@@ -54,7 +51,12 @@ const moneyOrUnavailable = (value, compact = false) => (
   Number.isFinite(value) && value > 0 ? (compact ? compactMoney : money).format(value) : 'Not available'
 );
 const initialDashboard = dashboardDataFromApi({}, '');
-const addressKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const signedPercent = value => Number.isFinite(value)
+  ? `${value > 0 ? '+' : ''}${value.toFixed(1)}%` : 'Unavailable';
+function weighting(summary) {
+  const factors = [summary.usesFit && 'similarity', summary.usesDistance && 'distance'].filter(Boolean);
+  return factors.length ? `Weighted by ${factors.join(' and ')}` : 'Equal weights';
+}
 
 function Metric({ label, value, detail, tone = 'default', icon: Icon }) {
   return (
@@ -78,27 +80,6 @@ function ChartTooltip({ active, payload, label }) {
   );
 }
 
-function InputStepper({ label, value, min, max, step, suffix, onChange }) {
-  return (
-    <label className="field-control">
-      <span>{label}</span>
-      <div className="field-control__input">
-        <input
-          type="number"
-          value={value ?? ''}
-          disabled={value == null}
-          placeholder={value == null ? 'Not reported' : undefined}
-          min={min}
-          max={max}
-          step={step}
-          onChange={(event) => onChange(Number(event.target.value))}
-        />
-        <small>{suffix}</small>
-      </div>
-    </label>
-  );
-}
-
 function App() {
   const requestSequence = useRef(0);
   const requestInFlight = useRef(false);
@@ -106,59 +87,38 @@ function App() {
   const [query, setQuery] = useState('');
   const [dashboard, setDashboard] = useState(initialDashboard);
   const [isLoading, setIsLoading] = useState(false);
-  const [dataMode, setDataMode] = useState('snapshot');
   const [neighborhoodRadius, setNeighborhoodRadius] = useState(1);
   const [neighborhoodAge, setNeighborhoodAge] = useState(180);
   const [loadError, setLoadError] = useState('');
-  const [scenario, setScenario] = useState({
-    beds: initialDashboard.subject.beds,
-    baths: initialDashboard.subject.baths,
-    squareFeet: initialDashboard.subject.squareFeet,
-    acres: initialDashboard.subject.acres,
-    yearBuilt: initialDashboard.subject.yearBuilt,
-  });
+  const [selection, setSelection] = useState(null);
+  const [appliedScope, setAppliedScope] = useState(null);
   const [historyRange, setHistoryRange] = useState(10);
   const [showSubjectIndex, setShowSubjectIndex] = useState(true);
-  const [notice, setNotice] = useState('');
-
   const currentSubject = dashboard.subject;
   const currentMarket = dashboard.market;
-  const estimate = useMemo(() => scenarioEstimate(currentSubject, scenario), [currentSubject, scenario]);
-  const hasRange = Number.isFinite(currentSubject.low) && Number.isFinite(currentSubject.high);
-  const scenarioOffset = estimate - currentSubject.estimate;
-  const estimateLow = hasRange ? currentSubject.low + scenarioOffset : null;
-  const estimateHigh = hasRange ? currentSubject.high + scenarioOffset : null;
-  const filteredComps = dashboard.comparables;
+  const { estimate, marketBenchmark, marketFallback, low, high, listingPrice, squareFeet } = currentSubject;
+  const hasRange = estimate > 0 && low > 0 && high >= low;
+  const neighborhood = useMemo(() => neighborhoodHomes(
+    dashboard.neighborhood?.status === 'ok' ? dashboard.neighborhood.listings : [], currentSubject,
+  ), [dashboard.neighborhood, currentSubject]);
+  const fit = useMemo(() => {
+    const selected = selection ?? defaultModelFactors(neighborhood.rows, currentSubject.regressionFacts);
+    return { neighborhood, selected, model: fitNeighborhoodModel(neighborhood.rows, selected) };
+  }, [neighborhood, selection, currentSubject]);
   const compSummary = useMemo(
-    () => summarizeComparables(filteredComps, estimate, scenario.squareFeet),
-    [filteredComps, estimate, scenario.squareFeet],
+    () => summarizeComparables(dashboard.comparables, estimate, squareFeet),
+    [dashboard.comparables, estimate, squareFeet],
   );
-  const eligibleDealComparables = useMemo(
-    () => dashboard.comparables.filter((comp) => addressKey(comp.fullAddress) !== addressKey(currentSubject.address)),
-    [dashboard.comparables, currentSubject.address],
+  const active = dashboard.comparables.filter(comp => comp.status.toLowerCase() === 'active');
+  const activeOnly = active.length >= 3;
+  const deal = comparableDealAssessment(activeOnly ? active : dashboard.comparables, listingPrice, squareFeet);
+  const { rows: history, basis } = useMemo(
+    () => indexedHistory(currentMarket.history, historyRange, estimate),
+    [currentMarket.history, historyRange, estimate],
   );
-  const activeDealComparables = useMemo(
-    () => eligibleDealComparables.filter((comp) => comp.status === 'Active'),
-    [eligibleDealComparables],
-  );
-  const dealComparables = activeDealComparables.length >= 3 ? activeDealComparables : eligibleDealComparables;
-  const dealAssessment = useMemo(
-    () => comparableDealAssessment(dealComparables, currentSubject.listingPrice, scenario.squareFeet),
-    [dealComparables, currentSubject.listingPrice, scenario.squareFeet],
-  );
-  const history = useMemo(() => {
-    const sliced = sliceHistory(currentMarket.history, historyRange);
-    const latestBasis = currentMarket.history.at(-1)?.bedroom || currentMarket.history.at(-1)?.city || currentSubject.marketBenchmark || 1;
-    return sliced.map((point) => ({
-      ...point,
-      subjectIndex: Math.round((point.bedroom || point.city) * (estimate / latestBasis)),
-    }));
-  }, [currentMarket.history, currentSubject.marketBenchmark, historyRange, estimate]);
-  const premium = currentSubject.marketBenchmark ? ((estimate / currentSubject.marketBenchmark) - 1) * 100 : 0;
-  const fiveYearHistory = sliceHistory(currentMarket.history, 5);
-  const fiveYearChange = fiveYearHistory.length > 1
-    ? ((fiveYearHistory.at(-1).city / fiveYearHistory[0].city) - 1) * 100
-    : 0;
+  const premium = estimate > 0 && marketBenchmark > 0 ? (estimate / marketBenchmark - 1) * 100 : null;
+  const fiveYearChange = marketChange(currentMarket.history, 5);
+  const pendingScope = appliedScope && (appliedScope.radius !== neighborhoodRadius || appliedScope.age !== neighborhoodAge);
 
   const analyzeAddress = async (address) => {
     const normalized = address.trim();
@@ -166,22 +126,15 @@ function App() {
     requestInFlight.current = true;
     const requestId = ++requestSequence.current;
     setIsLoading(true);
+    setHasResults(false);
     setLoadError('');
     try {
       const nextDashboard = await fetchAddressAnalysis(normalized, fetch, { radiusMiles: neighborhoodRadius, maxAgeDays: neighborhoodAge });
       if (requestId !== requestSequence.current) return;
       setDashboard(nextDashboard);
-      setDataMode('api');
+      setSelection(null);
+      setAppliedScope({ radius: neighborhoodRadius, age: neighborhoodAge });
       setHasResults(true);
-      setScenario({
-        beds: nextDashboard.subject.beds,
-        baths: nextDashboard.subject.baths,
-        squareFeet: nextDashboard.subject.squareFeet,
-        acres: nextDashboard.subject.acres,
-        yearBuilt: nextDashboard.subject.yearBuilt,
-      });
-      setNotice(`Analysis updated for ${nextDashboard.subject.address}.`);
-      setTimeout(() => setNotice(''), 3600);
     } catch (error) {
       if (requestId === requestSequence.current) {
         setLoadError(error.message || 'Address analysis could not be loaded.');
@@ -196,24 +149,19 @@ function App() {
     void analyzeAddress(query);
   };
 
-  const premiumLabel = `${premium >= 0 ? '+' : ''}${premium.toFixed(1)}%`;
-  const fiveYearLabel = `${fiveYearChange >= 0 ? '+' : ''}${fiveYearChange.toFixed(1)}%`;
-  const dealPercent = dealAssessment.discountPercent;
-  const dealLabel = dealPercent == null
-    ? ['error', 'unavailable'].includes(currentSubject.listingLookupStatus) ? 'Listing lookup unavailable' : 'No active listing to compare'
-    : dealPercent >= 10
-      ? 'Strong potential discount'
-      : dealPercent >= 3
-        ? 'Below comparable homes'
-        : dealPercent > -3
-          ? 'In line with comparable homes'
-          : dealPercent > -10
-            ? 'Above comparable homes'
-            : 'Substantial comparable premium';
-  const dealTone = dealPercent == null ? 'neutral' : dealPercent >= 3 ? 'positive' : dealPercent <= -3 ? 'negative' : 'neutral';
-  const listingDetail = currentSubject.listingPrice
-    ? [currentSubject.listedDate !== 'Not available' ? `Listed ${currentSubject.listedDate}` : null, currentSubject.daysOnMarket ? `${currentSubject.daysOnMarket} days on market` : null].filter(Boolean).join(' | ') || 'Active RentCast sale listing'
-    : ['error', 'unavailable'].includes(currentSubject.listingLookupStatus) ? 'Listing lookup unavailable' : 'No active sale listing found';
+  const lookupFailed = ['error', 'unavailable'].includes(currentSubject.listingLookupStatus);
+  const listingDetail = listingPrice
+    ? [currentSubject.listedDate !== 'Not available' ? `Listed ${currentSubject.listedDate}` : null,
+      currentSubject.daysOnMarket ? `${currentSubject.daysOnMarket} days on market` : null].filter(Boolean).join(' | ') || 'Active RentCast sale listing'
+    : lookupFailed ? 'Listing lookup unavailable' : 'No active sale listing found';
+  const dealLabel = !listingPrice ? listingDetail : !deal.expectedValue ? 'At least three comparable listings required'
+    : deal.dollarGap > 0 ? 'Below the comparison price' : deal.dollarGap < 0 ? 'Above the comparison price' : 'At the comparison price';
+  const dealTone = deal.discountPercent == null ? 'neutral'
+    : deal.discountPercent > 0 ? 'positive' : deal.discountPercent < 0 ? 'negative' : 'neutral';
+  const lastSale = currentSubject.lastSaleDate?.slice(0, 10);
+  const lastSaleDate = /^\d{4}-\d{2}-\d{2}$/.test(lastSale) && Number.isFinite(Date.parse(lastSale))
+    ? new Date(lastSale).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+    : currentSubject.lastSaleDate;
 
   return (
     <main className="app-shell">
@@ -232,115 +180,106 @@ function App() {
       <section className="workspace-header" id="overview">
         <div className="workspace-header__copy">
           <h1>Home and neighborhood valuation model</h1>
+          {hasResults && <p className="result-address" role="status">Showing results for <strong>{currentSubject.address}</strong></p>}
         </div>
         <div className="address-entry">
         <form className="address-search" onSubmit={runAnalysis}>
           <MapPin size={18} aria-hidden="true" />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} required aria-describedby={isLoading ? "analysis-progress" : undefined} aria-label="Property address" placeholder="Insert the full address [Street address, City, ST ZIP]" />
+          <input value={query} disabled={isLoading} maxLength={500} onChange={(event) => { setQuery(event.target.value); setLoadError(''); }} required aria-describedby={isLoading ? "analysis-progress" : undefined} aria-label="Property address" placeholder="Insert the full address [Street address, City, ST ZIP]" />
           <button type="submit" disabled={isLoading || !query.trim()}>{isLoading ? <RefreshCw className="is-spinning" size={17} /> : <Search size={17} />}{isLoading ? 'Analyzing' : 'Analyze'}</button>
         </form>
         {isLoading && <p id="analysis-progress" className="analysis-progress" role="status"><Info size={18} aria-hidden="true" /><span>Your analysis is running. This may take 1–2 minutes.</span></p>}
         {!hasResults && loadError && <p className="analysis-request-error" role="alert">{loadError} Please try again.</p>}
         </div>
-        {notice && <div className="toast" role="status"><Check size={16} />{notice}</div>}
       </section>
 
 
       {hasResults && !isLoading && <div className="dashboard-grid" data-state="ready">
-        <aside className="scenario-panel" aria-label="Property scenario controls">
-          <div className="control-grid">
-            <InputStepper label="Bedrooms" value={scenario.beds} min={1} max={8} step={1} suffix="beds" onChange={(value) => setScenario({ ...scenario, beds: value })} />
-            <InputStepper label="Bathrooms" value={scenario.baths} min={1} max={50} step={0.5} suffix="baths" onChange={(value) => setScenario({ ...scenario, baths: value })} />
-            <InputStepper label="Living area" value={scenario.squareFeet} min={500} max={100000} step={50} suffix="sqft" onChange={(value) => setScenario({ ...scenario, squareFeet: value })} />
-            <InputStepper label="Lot size" value={scenario.acres} min={0.03} max={100} step={0.01} suffix="acres" onChange={(value) => setScenario({ ...scenario, acres: value })} />
-            <InputStepper label="Year built" value={scenario.yearBuilt} min={1700} max={2026} step={1} suffix="year" onChange={(value) => setScenario({ ...scenario, yearBuilt: value })} />
-            <NeighborhoodScopeControls
-              loading={isLoading} radius={neighborhoodRadius} maxAge={neighborhoodAge}
-              onScopeChange={(radiusMiles, maxAgeDays) => {
-                setNeighborhoodRadius(radiusMiles); setNeighborhoodAge(maxAgeDays);
-                setNotice('Neighborhood settings updated. Click Analyze to apply them.');
-              }}
-            />
-          </div>
-          {hasResults && <div className="scenario-impact">
-            <div><SlidersHorizontal size={16} /><span>Scenario impact</span></div>
-            <strong className={estimate >= currentSubject.estimate ? 'positive' : 'negative'}>{estimate >= currentSubject.estimate ? '+' : ''}{money.format(estimate - currentSubject.estimate)}</strong>
-            <small>Heuristic adjustment from address baseline</small>
-          </div>}
-          {hasResults && <div className="source-note"><Info size={15} /><p><strong>{currentSubject.valuationSource}</strong> with Zillow market history. {dashboard.warnings[0] || 'Values are estimates, not an appraisal.'}</p></div>}
-        </aside>
+        <PropertyScenario key={fit.selected.join(',')} subject={currentSubject} model={fit.model}>
+          <NeighborhoodScopeControls
+            loading={isLoading} radius={neighborhoodRadius} maxAge={neighborhoodAge}
+            onScopeChange={(radius, age) => { setNeighborhoodRadius(radius); setNeighborhoodAge(age); }}
+          />
+          {pendingScope && <p className="scope-notice" role="status">Showing the previous search ({appliedScope.radius} mi, {appliedScope.age} days). Click Analyze to apply these settings.</p>}
+          <div className="source-note"><Info size={15} /><p>{dashboard.warnings[0] || 'The model uses asking prices. A home may sell for more or less.'}</p></div>
+        </PropertyScenario>
 
         <div className="analysis-canvas">
           <section className="metrics-row" aria-label="Valuation summary">
-            <Metric icon={CircleDollarSign} label={currentSubject.valuationSource === 'Zillow market benchmark' ? 'Market fallback (no AVM)' : 'RentCast estimated value'} value={moneyOrUnavailable(estimate)} detail={hasRange ? `${moneyOrUnavailable(estimateLow, true)} - ${moneyOrUnavailable(estimateHigh, true)} range` : 'Valuation range not reported'} tone="primary" />
-            <Metric icon={Building2} label="City benchmark" value={moneyOrUnavailable(currentSubject.marketBenchmark)} detail={`Zillow ZHVI | ${currentSubject.marketAsOf}`} />
-            <Metric icon={TrendingUp} label="Market premium" value={hasResults ? premiumLabel : 'Unavailable'} detail={`vs. ${currentMarket.location} SFR benchmark`} tone={premium >= 0 ? 'positive' : 'default'} />
-            <Metric icon={BarChart3} label="Weighted comp value" value={moneyOrUnavailable(compSummary.weightedValue, true)} detail={`${compSummary.count} comparable properties`} />
-            <Metric icon={Activity} label="5-year market change" value={hasResults ? fiveYearLabel : 'Unavailable'} detail={`${currentMarket.location} single-family index`} tone={fiveYearChange >= 0 ? 'positive' : 'default'} />
+            {marketFallback > 0
+              ? <Metric icon={CircleDollarSign} label="Market fallback (no AVM)" value={moneyOrUnavailable(marketFallback)} detail={`Zillow · ${currentMarket.primaryLabel} · ${currentSubject.marketFallbackAsOf}`} tone="primary" />
+              : <Metric icon={CircleDollarSign} label="RentCast estimated value" value={moneyOrUnavailable(estimate)} detail={hasRange ? `${moneyOrUnavailable(low)} – ${moneyOrUnavailable(high)} range` : 'Valuation range not reported'} tone="primary" />}
+            <Metric icon={Building2} label="City benchmark" value={moneyOrUnavailable(marketBenchmark)} detail={`Zillow single-family index · ${currentSubject.marketAsOf}`} />
+            <Metric icon={TrendingUp} label="Market premium" value={signedPercent(premium)} detail={`RentCast estimate vs. ${currentMarket.location} single-family index`} tone={premium > 0 ? 'positive' : 'default'} />
+            <Metric icon={BarChart3} label="Comparable asking prices" value={moneyOrUnavailable(compSummary.weightedValue, true)} detail={`${compSummary.count} listings · ${weighting(compSummary)}`} />
+            <Metric icon={Activity} label="5-year market change" value={signedPercent(fiveYearChange)} detail={fiveYearChange == null ? 'Both months are required, five years apart' : `${currentMarket.location} single-family index`} tone={fiveYearChange > 0 ? 'positive' : 'default'} />
           </section>
 
-          <NeighborhoodRegression key={`${currentSubject.address}-${dashboard.neighborhood?.radius_miles}-${dashboard.neighborhood?.max_age_days}-${dashboard.neighborhood?.status}-${dashboard.freshness?.retrievedAt}`} subject={currentSubject}
-            comparables={dashboard.neighborhood?.status === 'ok' ? dashboard.neighborhood.listings : []}
-            source={hasResults ? dashboard.neighborhood : { status: 'idle' }} />
+          <NeighborhoodRegression subject={currentSubject} fit={fit} onSelectedChange={setSelection}
+            comparables={neighborhood.rows} source={dashboard.neighborhood} />
 
           <section className="analysis-section" id="market">
             <div className="section-heading">
-              <div><span className="eyebrow">Market trajectory</span><h2>Value history and home-type context</h2><p>Compare the city index, available bedroom segment, and an indexed version of this property.</p></div>
+              <div><span className="eyebrow">Market trajectory</span><h2>Value history and home-type context</h2><p>How have home values in {currentMarket.location} changed over time? I use Zillow’s Home Value Index (ZHVI) to track the typical home in each group.</p></div>
               <div className="chart-actions">
                 <div className="segmented" aria-label="History range">
                   {[1, 5, 10, 'all'].map((range) => <button key={range} className={historyRange === range ? 'is-active' : ''} onClick={() => setHistoryRange(range)}>{range === 'all' ? 'All' : `${range}Y`}</button>)}
                 </div>
-                <label className="toggle"><input type="checkbox" checked={showSubjectIndex} onChange={(event) => setShowSubjectIndex(event.target.checked)} /><span />Subject index</label>
+                <label className="toggle"><input type="checkbox" disabled={!basis} checked={Boolean(basis && showSubjectIndex)} onChange={(event) => setShowSubjectIndex(event.target.checked)} /><span />Hypothetical history</label>
               </div>
             </div>
-            <div className="chart-frame chart-frame--history">
+            {history.length ? <div className="chart-frame chart-frame--history">
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={history} margin={{ top: 16, right: 24, left: 4, bottom: 8 }}>
+                <ComposedChart key={historyRange} data={history} margin={{ top: 16, right: 24, left: 4, bottom: 8 }}>
                   <CartesianGrid stroke="#dfe4df" strokeDasharray="3 4" vertical={false} />
                   <XAxis dataKey="date" minTickGap={40} tick={{ fill: '#66706a', fontSize: 12 }} axisLine={false} tickLine={false} />
                   <YAxis width={72} tickFormatter={(value) => compactMoney.format(value)} tick={{ fill: '#66706a', fontSize: 12 }} axisLine={false} tickLine={false} domain={['auto', 'auto']} />
                   <Tooltip content={<ChartTooltip />} />
                   <Legend verticalAlign="top" align="left" iconType="line" wrapperStyle={{ paddingBottom: 18, fontSize: 12 }} />
-                  <Line type="monotone" dataKey="city" name="City SFR ZHVI" stroke="#365b50" strokeWidth={2.5} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="city" name="Single-family homes" stroke="#365b50" strokeWidth={2.5} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />
                   {currentMarket.hasBedroomSeries && <Line type="monotone" dataKey="bedroom" name={currentMarket.primaryLabel} stroke="#d18b35" strokeWidth={2.2} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />}
-                  {showSubjectIndex && <Line type="monotone" dataKey="subjectIndex" name="Subject indexed value" stroke="#b7433f" strokeWidth={2.5} strokeDasharray="7 5" dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />}
+                  {basis && showSubjectIndex && <Line type="monotone" dataKey="subjectIndex" name="Hypothetical home value" stroke="#b7433f" strokeWidth={2.5} strokeDasharray="7 5" dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />}
                   <Brush dataKey="date" height={25} stroke="#9aa79f" fill="#f6f8f5" travellerWidth={8} />
                 </ComposedChart>
               </ResponsiveContainer>
-            </div>
+            </div> : <p>Market history is unavailable for this period.</p>}
             <div className="insight-strip">
-              <div><Sparkles size={16} /><span><strong>Indexed value</strong> preserves the subject home's current premium while applying historical bedroom-segment movement.</span></div>
-              <div><CalendarDays size={16} /><span>AVM requested: <strong>{currentSubject.valuationAsOf}</strong></span></div>
+              <div><Sparkles size={16} /><span>{basis
+                ? `What if this home had moved with the ${basis === 'bedroom' ? currentMarket.primaryLabel.toLowerCase() : 'single-family homes'} index? I work backward from the RentCast estimate. The dashed line is a hypothetical history.`
+                : 'A hypothetical history requires a RentCast estimate and a usable market index.'}</span></div>
+              {estimate > 0 && <div><CalendarDays size={16} /><span>RentCast estimate requested in <strong>{currentSubject.valuationAsOf}</strong></span></div>}
             </div>
           </section>
 
           <section className="property-facts">
             <div className="section-heading"><div><span className="eyebrow">Subject property</span><h2>Property facts</h2></div></div>
             <div className="facts-grid">
-              <div><BedDouble size={18} /><span>Beds / baths<strong>{scenario.beds ?? 'Unknown'} / {(scenario.baths == null ? 'Unknown' : scenario.baths.toFixed(1))}</strong></span></div>
-              <div><Ruler size={18} /><span>Living area<strong>{scenario.squareFeet == null ? 'Unknown' : `${number.format(scenario.squareFeet)} sqft`}</strong></span></div>
-              <div><LandPlot size={18} /><span>Lot size<strong>{(scenario.acres == null ? 'Unknown' : scenario.acres.toFixed(2))} acres</strong></span></div>
-              <div><CalendarDays size={18} /><span>Year built<strong>{scenario.yearBuilt ?? 'Unknown'}</strong></span></div>
+              <div><BedDouble size={18} /><span>Beds / baths<strong>{currentSubject.beds ?? 'Unknown'} / {(currentSubject.baths == null ? 'Unknown' : currentSubject.baths.toFixed(1))}</strong></span></div>
+              <div><Ruler size={18} /><span>Living area<strong>{currentSubject.squareFeet == null ? 'Unknown' : `${number.format(currentSubject.squareFeet)} sqft`}</strong></span></div>
+              <div><LandPlot size={18} /><span>Lot size<strong>{(currentSubject.acres == null ? 'Unknown' : currentSubject.acres.toFixed(2))} acres</strong></span></div>
+              <div><CalendarDays size={18} /><span>Year built<strong>{currentSubject.yearBuilt ?? 'Unknown'}</strong></span></div>
               <div><CircleDollarSign size={18} /><span>Last sale<strong>{moneyOrUnavailable(currentSubject.lastSalePrice)}</strong></span></div>
-              <div><Bath size={18} /><span>Last sale date<strong>{currentSubject.lastSaleDate}</strong></span></div>
+              <div><Bath size={18} /><span>Last sale date<strong>{lastSaleDate}</strong></span></div>
             </div>
           </section>
 
-          <section className="deal-assessment" aria-label="Comparable deal assessment">
+          <section className="deal-assessment" aria-label="Comparable listing comparison">
             <div className="section-heading deal-assessment__heading">
-              <div><span className="eyebrow">Listing price comparison</span><h2>Comparable deal assessment</h2><p>See whether the asking price is below or above nearby comparable listings.</p></div>
-              <span className={`confidence-pill confidence-pill--${dealAssessment.confidence.toLowerCase()}`}>{dealAssessment.confidence} confidence</span>
+              <div><span className="eyebrow">Listing price comparison</span><h2>How does the asking price compare?</h2>
+                <p>Here, I compare the asking price with prices from RentCast’s comparable listings, using the home’s reported characteristics.</p></div>
+              <span className={`confidence-pill confidence-pill--${deal.quality.toLowerCase()}`}>Comparable data quality · {deal.quality}</span>
             </div>
             <div className="deal-grid">
-              <div className="deal-stat deal-stat--asking"><span>Current asking price</span><strong>{moneyOrUnavailable(currentSubject.listingPrice)}</strong><small>{listingDetail}</small></div>
-              <div className="deal-stat"><span>Comp-supported value</span><strong>{moneyOrUnavailable(dealAssessment.expectedValue)}</strong><small>{dealAssessment.adjustedForSize ? 'Adjusted to subject living area' : 'Weighted by fit and distance'}</small></div>
-              <div className={`deal-stat deal-stat--${dealTone}`}><span>Comparable discount</span><strong>{dealPercent == null ? 'Not available' : `${dealPercent >= 0 ? '+' : ''}${dealPercent.toFixed(1)}%`}</strong><small>{dealLabel}</small></div>
-              <div className={`deal-stat deal-stat--${dealTone}`}><span>Dollar difference</span><strong>{dealAssessment.dollarGap == null ? 'Not available' : `${dealAssessment.dollarGap >= 0 ? '+' : '-'}${money.format(Math.abs(dealAssessment.dollarGap))}`}</strong><small>{dealAssessment.dollarGap == null ? 'Available when the property is actively listed' : dealAssessment.dollarGap >= 0 ? 'Below comp-supported value' : 'Above comp-supported value'}</small></div>
+              <div className="deal-stat deal-stat--asking"><span>Current asking price</span><strong>{moneyOrUnavailable(listingPrice)}</strong><small>{listingDetail}</small></div>
+              <div className="deal-stat"><span>Comparison price</span><strong>{moneyOrUnavailable(deal.expectedValue)}</strong><small>{deal.expectedValue ? deal.adjustedForSize ? 'Adjusted to reported living area' : 'Average asking price' : 'At least three listings required'}</small></div>
+              <div className={`deal-stat deal-stat--${dealTone}`}><span>Discount to comparison price</span><strong>{signedPercent(deal.discountPercent)}</strong><small>{dealLabel}</small></div>
+              <div className={`deal-stat deal-stat--${dealTone}`}><span>Dollar difference</span><strong>{deal.dollarGap == null ? 'Unavailable' : `${deal.dollarGap > 0 ? '+' : ''}${money.format(deal.dollarGap)}`}</strong><small>Comparison price minus asking price</small></div>
             </div>
-            <div className="deal-method"><Info size={15} /><span>Based on {dealAssessment.count} {activeDealComparables.length >= 3 ? 'active nearby listings' : 'nearby comparable properties'}. Active prices are seller expectations, not completed sale prices.</span></div>
+            <div className="deal-method"><Info size={15} /><span>{deal.count} {activeOnly ? 'active listings' : 'comparable listings, including any last asking prices for inactive homes'}. {deal.expectedValue ? weighting(deal) + '. ' : ''}A listing price tells us what the seller asked. It doesn’t tell us what the buyer paid.</span></div>
+            <div className="deal-method"><Info size={15} /><span>I use the number of homes, similarity scores, price dispersion and availability of distance data to rate the comparison. This is a rule of thumb. It doesn’t measure the probability that the asking price is fair.</span></div>
           </section>
 
-          <DataFreshness dashboard={dashboard} mode={dataMode} loading={isLoading} error={loadError} />
+          <DataFreshness dashboard={dashboard} mode="api" loading={isLoading} />
         </div>
       </div>}
 
