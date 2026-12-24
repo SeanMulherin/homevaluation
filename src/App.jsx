@@ -45,7 +45,7 @@ import NeighborhoodRegression from './NeighborhoodRegression';
 import DataFreshness, { NeighborhoodScopeControls } from './DataFreshness';
 
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
-const compactMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 1 });
+const compactMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const moneyOrUnavailable = (value, compact = false) => (
   Number.isFinite(value) && value > 0 ? (compact ? compactMoney : money).format(value) : 'Not available'
